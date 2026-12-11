@@ -1,0 +1,149 @@
+name: PT1570-R10 ImmortalWrt + Honk + Doona
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/pt1570-r10-honk-doona
+    paths:
+      - ".github/workflows/pt1570-r10-honk-doona.yml"
+      - "configs/pt1570-r10-honk.config"
+      - "scripts/prepare-pt1570-honk.sh"
+      - "README-PT1570-HONK.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pt1570-r10-honk-doona-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build PT1570-R10 (RTL9617C) with Honk + Doona
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOURCE_REPOSITORY: lyq1996/rtl9617c-openwrt
+      SOURCE_REF: refactor
+      HONK_TAG: v0.1.0-beta.7
+      DAEUNIVERSE_FEED_COMMIT: 2feceaca37f9f54754a95a574a86220f508854ac
+      FORCE_UNSAFE_CONFIGURE: 1
+    steps:
+      - name: Checkout workflow and build scripts
+        uses: actions/checkout@v4
+
+      - name: Checkout RTL9617C OpenWrt source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_REF }}
+          path: openwrt
+          fetch-depth: 1
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm dwarves libelf-dev libclang-dev \
+            flex bison g++ gawk gcc-multilib gettext git libncurses-dev \
+            libssl-dev python3 python3-dev python3-setuptools python3-pip \
+            rsync unzip zlib1g-dev file wget curl jq time xz-utils zstd \
+            device-tree-compiler ccache
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install Rust toolchain and bpf-linker
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned bpf-linker
+        run: |
+          cargo install bpf-linker --version 0.11.0 --locked
+          bpf-linker --version
+
+      - name: Prepare daeuniverse feed and Honk source
+        working-directory: openwrt
+        run: |
+          set -euxo pipefail
+          git clone https://github.com/daeuniverse/openwrt-packages.git package/daeuniverse
+          git -C package/daeuniverse checkout "${DAEUNIVERSE_FEED_COMMIT}"
+          git clone --depth 1 --branch "${HONK_TAG}" https://github.com/daeuniverse/honk.git package/daeuniverse/honk/src
+          grep -q '^src-link daeuniverse package/daeuniverse$' feeds.conf.default || \
+            echo 'src-link daeuniverse package/daeuniverse' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -p daeuniverse honk luci-app-honk luci-lib-daeuniverse vmlinux-btf-builtin
+          test -f package/daeuniverse/honk/src/Cargo.toml
+          test -x package/daeuniverse/honk/build.sh
+          grep -q 'DOONA_VERSION=' package/daeuniverse/honk/src/.github/ci/pins.env
+
+      - name: Configure PT1570-R10, BTF, Honk and LuCI
+        working-directory: openwrt
+        run: |
+          set -euxo pipefail
+          cp "${GITHUB_WORKSPACE}/configs/pt1570-r10-honk.config" .config
+          cat >> target/linux/rtl9617c/config-6.18 <<'EOF'
+          CONFIG_BPF=y
+          CONFIG_BPF_SYSCALL=y
+          CONFIG_DEBUG_INFO=y
+          CONFIG_DEBUG_INFO_DWARF5=y
+          CONFIG_DEBUG_INFO_BTF=y
+          CONFIG_DEBUG_INFO_BTF_MODULES=y
+          EOF
+          make defconfig
+          grep -E '^(CONFIG_TARGET_rtl9617c=y|CONFIG_TARGET_rtl9617c_generic=y|CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1570_r10_4ge=y|CONFIG_PACKAGE_honk=y|CONFIG_PACKAGE_luci-app-honk=y|CONFIG_PACKAGE_vmlinux-btf-builtin=y)' .config
+          grep -q '^CONFIG_DEBUG_INFO_BTF=y' target/linux/rtl9617c/config-6.18
+
+      - name: Download sources
+        working-directory: openwrt
+        run: |
+          set -euxo pipefail
+          make download -j2
+          find dl -type f -size -1k -delete
+
+      - name: Build firmware and packages
+        working-directory: openwrt
+        run: |
+          set -o pipefail
+          make -j2 V=s 2>&1 | tee "${GITHUB_WORKSPACE}/pt1570-r10-build.log"
+
+      - name: Verify BTF and Honk are in the image
+        working-directory: openwrt
+        run: |
+          set -euxo pipefail
+          KERNEL_DIR="$(find build_dir -type d -path '*/linux-rtl9617c_generic/linux-6.18*' | head -n1)"
+          test -n "${KERNEL_DIR}"
+          VMLINUX="$(find "${KERNEL_DIR}" -type f -name vmlinux | head -n1)"
+          test -n "${VMLINUX}"
+          readelf -S "${VMLINUX}" | grep -E '\.BTF([[:space:]]|$)'
+          grep -q '^CONFIG_PACKAGE_honk=y' .config
+          grep -q '^CONFIG_PACKAGE_luci-app-honk=y' .config
+          grep -q '^CONFIG_PACKAGE_vmlinux-btf-builtin=y' .config
+          find bin/targets/rtl9617c/generic -maxdepth 2 -type f -print
+          find bin/targets/rtl9617c/generic -type f \( -name '*pt1570*' -o -name '*manifest*' \) -print
+
+      - name: Collect firmware and build metadata
+        if: always()
+        run: |
+          mkdir -p artifacts
+          if [ -d openwrt/bin/targets/rtl9617c/generic ]; then
+            cp -a openwrt/bin/targets/rtl9617c/generic/. artifacts/
+          fi
+          cp pt1570-r10-build.log artifacts/ 2>/dev/null || true
+          {
+            echo "Source repository: ${SOURCE_REPOSITORY}"
+            echo "Source ref: ${SOURCE_REF}"
+            echo "Source commit: $(git -C openwrt rev-parse HEAD 2>/dev/null || echo unavailable)"
+            echo "Honk: ${HONK_TAG}"
+            echo "Doona: embedded via Honk native-ui"
+            echo "Target profile: youhua_pt1570_r10_4ge"
+            echo "Kernel BTF: verified from vmlinux .BTF section on successful build"
+          } > artifacts/BUILD-INFO.txt
+          (cd artifacts && sha256sum * > SHA256SUMS) || true
+
+      - name: Upload firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PT1570-R10-ImmortalWrt-Honk-Doona-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
