@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: pt1570-r10-honk-doona-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
