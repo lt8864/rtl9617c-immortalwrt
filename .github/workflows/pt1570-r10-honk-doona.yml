@@ -123,8 +123,18 @@ jobs:
           grep -q '^CONFIG_PACKAGE_honk=y' .config
           grep -q '^CONFIG_PACKAGE_luci-app-honk=y' .config
           grep -q '^CONFIG_PACKAGE_vmlinux-btf-builtin=y' .config
-          find bin/targets/rtl9617c/generic -maxdepth 2 -type f -print
-          find bin/targets/rtl9617c/generic -type f \( -name '*pt1570*' -o -name '*manifest*' \) -print
+          MANIFEST="$(find bin/targets/rtl9617c/generic -maxdepth 1 -type f -name '*.manifest' | head -n1)"
+          test -n "${MANIFEST}"
+          for package in honk luci-app-honk luci-lib-daeuniverse luci-i18n-daeuniverse-zh-cn vmlinux-btf-builtin; do
+            grep -E -q "^${package}([-[:space:]]|$)" "${MANIFEST}" || {
+              echo "Required package missing from firmware manifest: ${package}" >&2
+              exit 1
+            }
+          done
+          IMAGE="$(find bin/targets/rtl9617c/generic -maxdepth 1 -type f -name '*youhua_pt1570_r10_4ge*sysupgrade.itb' -print -quit)"
+          test -n "${IMAGE}"
+          echo "Verified firmware image: ${IMAGE}"
+          echo "Verified firmware manifest: ${MANIFEST}"
 
       - name: Collect firmware and build metadata
         if: always()
@@ -143,7 +153,7 @@ jobs:
             echo "Target profile: youhua_pt1570_r10_4ge"
             echo "Kernel BTF: verified from vmlinux .BTF section on successful build"
           } > artifacts/BUILD-INFO.txt
-          (cd artifacts && sha256sum * > SHA256SUMS) || true
+          (cd artifacts && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS) || true
 
       - name: Upload firmware artifacts
         if: always()
